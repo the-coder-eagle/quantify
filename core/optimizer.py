@@ -377,11 +377,15 @@ class EnsembleWeight:
             }, f, ensure_ascii=False, indent=2)
 
 
-def load_latest_weights(results_dir="results/optimizer") -> dict[str, float] | None:
+def load_latest_weights(results_dir="results/optimizer", *, include_ai_proposals=False) -> dict[str, float] | None:
     """Load the most recent weights from disk. Returns None if not found."""
     base = Path(results_dir)
     if not base.exists():
         return None
+    if include_ai_proposals:
+        weights = _load_ai_overrides(base).get("weights")
+        if isinstance(weights, dict) and weights:
+            return weights
 
     # Find latest date directory with weights.json
     dirs = sorted(
@@ -401,11 +405,12 @@ def load_latest_weights(results_dir="results/optimizer") -> dict[str, float] | N
     return None
 
 
-def load_latest_params(results_dir="results/optimizer") -> dict | None:
+def load_latest_params(results_dir="results/optimizer", *, include_ai_proposals=False) -> dict | None:
     """Load the most recent best_params from disk. Returns None if not found."""
     base = Path(results_dir)
     if not base.exists():
         return None
+    params = {}
 
     dirs = sorted(
         [d for d in base.iterdir() if d.is_dir()],
@@ -417,7 +422,26 @@ def load_latest_params(results_dir="results/optimizer") -> dict | None:
         if pf.exists():
             try:
                 with open(pf, encoding="utf-8") as f:
-                    return json.load(f)
+                    loaded = json.load(f)
+                if isinstance(loaded, dict):
+                    params = loaded
+                    break
             except Exception:
                 continue
-    return None
+    overrides = _load_ai_overrides(base).get("params", {}) if include_ai_proposals else {}
+    if not isinstance(overrides, dict):
+        return params or None
+    for name, override in overrides.items():
+        if isinstance(override, dict):
+            best = params.setdefault(name, {})
+            best["params"] = {**best.get("params", {}), **override}
+    return params or None
+
+
+def _load_ai_overrides(base: Path) -> dict:
+    try:
+        with (base / "ai_overrides.json").open(encoding="utf-8") as f:
+            overrides = json.load(f)
+    except (OSError, ValueError):
+        return {}
+    return overrides if isinstance(overrides, dict) else {}

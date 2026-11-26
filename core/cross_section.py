@@ -8,6 +8,8 @@ This module receives factor values from factors.py for all stocks and does:
 5. rank_all_stocks() — the master function that ties everything together
 """
 
+from datetime import date
+
 import pandas as pd
 import numpy as np
 
@@ -111,7 +113,7 @@ def ic_weighted_score(
     A ``min_weight`` floor is applied. Raw weights are softmax-normalised
     (temperature T=0.5), then the score is the dot product of those weights
     with the stock's Z-scored factor values (clipped to [-3, 3]).
-    Negative IC reverses the factor direction; zero IC keeps the raw factor direction.
+    A negative IC reverses that factor's contribution.
 
     Args:
         stock_factors: {factor_name: z-scored value} for one stock
@@ -144,8 +146,8 @@ def ic_weighted_score(
         if name in stock_factors and stock_factors[name] is not None:
             # Cap extreme Z-scores to avoid a single factor dominating
             zv = np.clip(float(stock_factors[name]), -3.0, 3.0)
-            direction = -1.0 if factor_ic[name] < 0 else 1.0
-            score += w_array[i] * zv * direction
+            direction = -1 if factor_ic[name] < 0 else 1
+            score += w_array[i] * direction * zv
 
     return round(float(score), 6)
 
@@ -226,7 +228,7 @@ def rank_all_stocks(
     return result.sort_values("score", ascending=False).reset_index(drop=True)
 
 
-def load_latest_ranking(rankings_dir: str = "data_cache/rankings") -> pd.DataFrame | None:
+def load_latest_ranking(rankings_dir: str = "data_cache/rankings", *, as_of: str | None = None) -> pd.DataFrame | None:
     """Load the most recent cross-section ranking snapshot."""
     from pathlib import Path
     import pandas as pd
@@ -238,8 +240,12 @@ def load_latest_ranking(rankings_dir: str = "data_cache/rankings") -> pd.DataFra
     files = sorted(base.glob("*.parquet"), reverse=True)
     for f in files:
         try:
+            snapshot_day = date.fromisoformat(f.stem).isoformat()
+            if as_of is not None and snapshot_day > as_of:
+                continue
             df = pd.read_parquet(f)
-            if not df.empty:
+            if not df.empty and {"code", "score"}.issubset(df):
+                df.attrs["date"] = snapshot_day
                 return df
         except Exception:
             continue

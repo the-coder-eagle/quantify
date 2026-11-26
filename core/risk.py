@@ -8,7 +8,7 @@ A_SHARE_LOT = 100
 def position_size(equity, price, risk_pct=0.02, stop_pct=0.05, lot=A_SHARE_LOT):
     """Fixed fractional: risk `risk_pct` of equity per trade."""
     if price <= 0 or stop_pct <= 0: return 0
-    value = equity * risk_pct / stop_pct
+    value = min(equity, equity * risk_pct / stop_pct)
     shares = int(value / price)
     return (shares // lot) * lot
 

@@ -17,15 +17,19 @@ def rsi(series: pd.Series, period: int = 14) -> pd.Series:
     delta = series.diff()
     gain = delta.clip(lower=0)
     loss = (-delta).clip(lower=0)
-    # Wilder's smoothing: alpha = 1/period, adjust=False
+    if len(series) <= period:
+        return pd.Series(np.nan, index=series.index, name="RSI")
+    # 先用最初 period 个涨跌幅的均值初始化，再按 Wilder 公式递推。
+    for changes in (gain, loss):
+        seed = changes.iloc[1:period + 1].mean()
+        changes.iloc[:period] = np.nan
+        changes.iloc[period] = seed
     avg_gain = gain.ewm(alpha=1.0 / period, adjust=False).mean()
     avg_loss = loss.ewm(alpha=1.0 / period, adjust=False).mean()
-    # Suppress first period rows (insufficient data)
-    avg_gain.iloc[:period] = np.nan
-    avg_loss.iloc[:period] = np.nan
     rs = avg_gain / avg_loss.replace(0, np.nan)
     result = 100.0 - 100.0 / (1.0 + rs)
     result[avg_loss == 0] = 100.0
+    result[(avg_loss == 0) & (avg_gain == 0)] = 50.0
     result = result.clip(0, 100)
     result.name = "RSI"
     return result

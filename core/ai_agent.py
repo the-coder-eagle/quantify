@@ -1,23 +1,20 @@
 """
 AI Agent with application-level tool validation for strategy research.
 
-The AI can call named read tools (backtest, market data, performance),
-and save parameter/weight proposals bounded by hardcoded validation limits.
+The AI can call named read tools and save parameter or weight proposals.
 All write operations are audit-logged to results/audit/{date}.jsonl.
-
-No arbitrary filesystem or network tool, real-trading tool, or audit deletion
-tool is exposed. Named tools can fetch market data and write to fixed paths.
-This is not an operating-system security sandbox.
+Named tools can fetch market data and write to fixed paths.
 """
 
-import json, time, os
+import json, time, re
 import math
 from datetime import date, datetime
 from pathlib import Path
+from tempfile import NamedTemporaryFile
+from threading import Lock
 from typing import Any, Callable
 
 import pandas as pd
-import numpy as np
 from loguru import logger
 
 # ── Hardcoded safety bounds (AI cannot bypass these) ──
@@ -36,6 +33,19 @@ MAX_FORCE_RESCAN_PER_DAY = 3
 MAX_WRITE_OPS_PER_MINUTE = 10
 MAX_WATCHLIST_SIZE = 20
 MAX_TOOL_CALLS_PER_TURN = 5
+_TOOL_WRITE_LOCK = Lock()
+
+
+def _write_json(path, data):
+    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, delete=False) as handle:
+        temporary = Path(handle.name)
+        try:
+            json.dump(data, handle, ensure_ascii=False, indent=2)
+            handle.close()
+            temporary.replace(path)
+        finally:
+            handle.close()
+            temporary.unlink(missing_ok=True)
 
 
 # ─────────────────────────────────────────────────────────────
@@ -120,7 +130,6 @@ class ToolRegistry:
         self._register("adjust_strategy_params", self._adjust_strategy_params, "write")
         self._register("adjust_ensemble_weights", self._adjust_ensemble_weights, "write")
         self._register("add_to_watchlist", self._add_to_watchlist, "write")
-        self._register("force_rescan", self._force_rescan, "write")
 
     def _register(self, name: str, fn: Callable, permission: str):
         self._tools[name] = {"fn": fn, "permission": permission}
@@ -193,6 +202,8 @@ class ToolRegistry:
             "rows": len(df),
             "latest_close": float(latest["Close"]),
             "latest_volume": int(latest["Volume"]) if "Volume" in df.columns else 0,
+            "last_trade_date": df.index[-1].strftime("%Y-%m-%d"),
+            "source": df.attrs.get("source", "local_cache"),
         }
 
     def _get_optimization_results(self) -> dict:
@@ -233,11 +244,10 @@ class ToolRegistry:
 
     def _adjust_strategy_params(self, strategy_name: str, params: dict,
                                 reason: str = "", override_dir: str = None) -> dict:
-        """Save a strategy parameter proposal; not automatically activated."""
+        """保存策略参数提案，由用户在面板里选择是否使用。"""
         bounds = PARAM_BOUNDS.get(strategy_name)
         if bounds is None:
             return {"error": f"Unknown strategy: {strategy_name}. Valid: {list(PARAM_BOUNDS.keys())}"}
-
         if not isinstance(params, dict) or not params:
             return {"error": "Params must be a nonempty object"}
 
@@ -245,9 +255,9 @@ class ToolRegistry:
         for key, val in params.items():
             if key not in bounds:
                 return {"error": f"Unknown param '{key}' for {strategy_name}. Valid: {list(bounds.keys())}"}
-            if isinstance(val, bool) or not isinstance(val, (int, float)) or not math.isfinite(val):
+            if type(val) not in (int, float) or not math.isfinite(val):
                 return {"error": f"Param '{key}={val}' must be numeric, got {type(val).__name__}"}
-            if key in {"fast", "slow", "signal", "lookback", "bb_window"} and not isinstance(val, int):
+            if key in {"fast", "slow", "signal", "lookback", "bb_window"} and type(val) is not int:
                 return {"error": f"Param '{key}' must be an integer"}
             lo, hi = bounds[key]
             if not (lo <= val <= hi):
@@ -256,8 +266,15 @@ class ToolRegistry:
                     "rejected": True,
                 }
 
-        # Apply: write to disk as a manual override
+        from .optimizer import load_latest_params
+        from .strategies import ALL_STRATEGIES
         base = Path(override_dir) if override_dir else Path("results/optimizer")
+        current = load_latest_params(base, include_ai_proposals=True) or {}
+        defaults = vars(dict(ALL_STRATEGIES)[strategy_name])
+        effective = {**defaults, **current.get(strategy_name, {}).get("params", {}), **params}
+        if "fast" in effective and "slow" in effective and effective["fast"] >= effective["slow"]:
+            return {"error": "The fast window must be shorter than the slow window"}
+
         override_path = base / "ai_overrides.json"
         override_path.parent.mkdir(parents=True, exist_ok=True)
         overrides = {}
@@ -265,16 +282,15 @@ class ToolRegistry:
             with open(override_path, encoding="utf-8") as f:
                 overrides = json.load(f)
         overrides.setdefault("params", {})
-        overrides["params"][strategy_name] = params
+        overrides["params"].setdefault(strategy_name, {}).update(params)
         overrides["_last_modified"] = datetime.now().isoformat()
         overrides["_reason"] = reason
-        with open(override_path, "w", encoding="utf-8") as f:
-            json.dump(overrides, f, ensure_ascii=False, indent=2)
+        _write_json(override_path, overrides)
 
         return {
             "status": "saved",
             "active": False,
-            "message": "Saved as an override proposal; runtime loaders do not apply AI overrides.",
+            "message": "已保存提案。需要用户启用后，个股分析和信号扫描才会读取。",
             "strategy": strategy_name,
             "params": params,
             "bounds_checked": True,
@@ -282,16 +298,14 @@ class ToolRegistry:
 
     def _adjust_ensemble_weights(self, weights: dict[str, float],
                                  reason: str = "", override_dir: str = None) -> dict:
-        """Save inactive weight proposals: sum = 1.0, each >= 5%, max change <= 30%."""
+        """保存策略票权提案。权重和为 1，每项至少 5%，单项变化不超过 30%。"""
         from .optimizer import load_latest_weights
 
-        if not isinstance(weights, dict) or set(weights) != set(PARAM_BOUNDS):
-            return {"error": "Weights must include exactly all five known strategies"}
-        if any(isinstance(w, bool) or not isinstance(w, (int, float))
-               or not math.isfinite(w) for w in weights.values()):
-            return {"error": "Weights must be finite numbers"}
-
         # Validate sum
+        if not isinstance(weights, dict) or set(weights) != set(PARAM_BOUNDS) or any(
+            type(w) not in (int, float) or not math.isfinite(w) for w in weights.values()
+        ):
+            return {"error": "Provide one valid numeric weight for each strategy"}
         total = sum(weights.values())
         if not math.isclose(total, 1.0, rel_tol=0, abs_tol=1e-8):
             return {"error": f"Weights must sum to 1.0, got {total:.3f}"}
@@ -303,15 +317,14 @@ class ToolRegistry:
 
         # Check max change vs current (respect override_dir for testability)
         results_dir = override_dir if override_dir else "results/optimizer"
-        current = load_latest_weights(results_dir=results_dir) or dict.fromkeys(PARAM_BOUNDS, 0.2)
-        if current:
-            for name, w in weights.items():
-                prev = current.get(name, 0.2)
-                if abs(w - prev) > MAX_WEIGHT_CHANGE:
-                    return {
-                        "error": f"Weight change for '{name}' ({prev:.2f}→{w:.2f}) exceeds max {MAX_WEIGHT_CHANGE:.0%}",
-                        "rejected": True,
-                    }
+        current = load_latest_weights(results_dir=results_dir) or {}
+        for name, w in weights.items():
+            prev = current.get(name, 0.2)
+            if abs(w - prev) > MAX_WEIGHT_CHANGE:
+                return {
+                    "error": f"Weight change for '{name}' ({prev:.2f}→{w:.2f}) exceeds max {MAX_WEIGHT_CHANGE:.0%}",
+                    "rejected": True,
+                }
 
         # Apply
         base = Path(override_dir) if override_dir else Path("results/optimizer")
@@ -324,13 +337,12 @@ class ToolRegistry:
         overrides["weights"] = weights
         overrides["_last_modified"] = datetime.now().isoformat()
         overrides["_reason"] = reason
-        with open(override_path, "w", encoding="utf-8") as f:
-            json.dump(overrides, f, ensure_ascii=False, indent=2)
+        _write_json(override_path, overrides)
 
         return {
             "status": "saved",
             "active": False,
-            "message": "Saved as an override proposal; runtime loaders do not apply AI overrides.",
+            "message": "已保存提案。需要用户启用后，个股分析和信号扫描才会读取。",
             "weights": weights,
             "max_change_checked": True,
             "min_weight_checked": True,
@@ -338,6 +350,8 @@ class ToolRegistry:
 
     def _add_to_watchlist(self, code: str, reason: str = "", override_dir: str = None) -> dict:
         """Add a stock to the AI watchlist (max 20 stocks)."""
+        from .data import normalize_stock_code
+        code = normalize_stock_code(code)
         base = Path(override_dir) if override_dir else Path("results/optimizer")
         wl_path = base / "ai_watchlist.json"
         wl_path.parent.mkdir(parents=True, exist_ok=True)
@@ -347,20 +361,14 @@ class ToolRegistry:
             with open(wl_path, encoding="utf-8") as f:
                 watchlist = json.load(f)
 
+        if code in watchlist:
+            return {"status": "already_exists", "code": code}
         if len(watchlist) >= MAX_WATCHLIST_SIZE:
             return {"error": f"Watchlist full (max {MAX_WATCHLIST_SIZE})"}
 
-        if code not in watchlist:
-            watchlist.append(code)
-            with open(wl_path, "w", encoding="utf-8") as f:
-                json.dump(watchlist, f, ensure_ascii=False)
-            return {"status": "added", "code": code, "watchlist_size": len(watchlist)}
-
-        return {"status": "already_exists", "code": code}
-
-    def _force_rescan(self) -> dict:
-        """Trigger an immediate parameter rescan (max 3 per day). Not implemented here — scheduled via scheduler.py."""
-        return {"status": "not_implemented", "message": "Use 'python scheduler.py --force' to trigger rescan"}
+        watchlist.append(code)
+        _write_json(wl_path, watchlist)
+        return {"status": "added", "code": code, "watchlist_size": len(watchlist)}
 
 
 # ─────────────────────────────────────────────────────────────
@@ -391,14 +399,14 @@ class AIAgent:
         self._system_prompt = self._build_system_prompt()
 
     def _build_system_prompt(self) -> str:
-        return f"""你是Quantify量化交易系统的AI代理。用户是大学生，资金约1200元人民币。
+        return f"""你是 Quantify 量化研究工具的分析助手。
 
 你有以下工具可用（通过JSON格式调用）：
 
 {self.tools.tool_descriptions()}
 
 规则：
-1. 分析股票时优先考虑用户买得起的（股价×100股 ≤ 1200元）
+1. 使用当前上下文中的资金与行情日期，数据缺失时说明缺失项
 2. 调整参数时必须在安全范围内，你会收到边界违规的错误提示
 3. 先读取数据了解情况，再做出修改建议
 4. 每次回复最多调用{MAX_TOOL_CALLS_PER_TURN}个工具
@@ -415,7 +423,6 @@ class AIAgent:
             return {"error": "Tool name must be a string"}
         if not isinstance(arguments, dict):
             return {"error": "Tool arguments must be an object"}
-        # override_dir is only a trusted Python/test hook, never model input.
         if "override_dir" in arguments:
             return {"error": "Tool callers cannot choose filesystem destinations"}
         tool = self.tools.get_tool(tool_name)
@@ -424,20 +431,19 @@ class AIAgent:
 
         # Rate-limit write operations
         if tool["permission"] == "write":
-            if tool_name == "force_rescan" and not self.rate_limiter.check_rescan():
-                return {"error": f"force_rescan limit reached ({MAX_FORCE_RESCAN_PER_DAY}/day)"}
             if not self.rate_limiter.check_write():
                 return {"error": f"Write rate limit reached ({MAX_WRITE_OPS_PER_MINUTE}/min)"}
 
         try:
-            result = tool["fn"](**arguments)
+            if tool["permission"] == "write":
+                with _TOOL_WRITE_LOCK:
+                    result = tool["fn"](**arguments)
+                    self.audit.log(tool_name, arguments, result, reason)
+            else:
+                result = tool["fn"](**arguments)
         except Exception as e:
             result = {"error": str(e)}
             logger.warning(f"Tool '{tool_name}' failed: {e}")
-
-        # Audit-log write operations
-        if tool["permission"] == "write":
-            self.audit.log(tool_name, arguments, result, reason)
 
         return result
 
@@ -455,38 +461,37 @@ class AIAgent:
             prompt_parts.append(f"\n个股数据:\n{stock_info}")
 
         full_prompt = "\n".join(prompt_parts)
-        response = self.ai.chat(full_prompt, user_message)
+        response = self.ai.chat(full_prompt, user_message) or "AI 本次没有返回正文。"
 
         # Parse and execute tool calls
-        if "<function_call>" in response:
-            parts = response.split("<function_call>")
-            text_response = parts[0].strip()
+        calls = re.findall(r"<function_call>(.*?)</function_call>", response, re.S)
+        if calls:
+            text_response = response.split("<function_call>", 1)[0].strip()
             tool_results = []
 
-            for part in parts[1:MAX_TOOL_CALLS_PER_TURN + 1]:
-                call_text = part.split("</function_call>")[0].strip()
+            for call_text in calls[:MAX_TOOL_CALLS_PER_TURN]:
                 try:
                     call = json.loads(call_text)
-                    if not isinstance(call, dict):
-                        tool_results.append("[解析失败] Tool call must be an object")
-                        continue
+                    if not isinstance(call, dict) or not isinstance(call.get("name"), str):
+                        raise ValueError("工具调用格式无效")
                     name = call.get("name", "")
                     args = call.get("arguments", {})
                     reason = call.get("reason", "")
                     result = self.execute_tool(name, args, reason)
-                    tool_results.append(f"[工具: {name}] {json.dumps(result, ensure_ascii=False)}")
-                except json.JSONDecodeError:
-                    tool_results.append(f"[解析失败] {call_text[:200]}")
-
-            if len(parts) - 1 > MAX_TOOL_CALLS_PER_TURN:
-                tool_results.append(f"[限制] 最多执行{MAX_TOOL_CALLS_PER_TURN}个工具，已跳过其余调用")
+                    tool_results.append(f"[工具: {name}] {json.dumps(result, ensure_ascii=False, default=str)}")
+                except ValueError:
+                    tool_results.append("[解析失败] 工具调用格式无效")
+            if len(calls) > MAX_TOOL_CALLS_PER_TURN:
+                tool_results.append(f"[限制] 已达到本轮 {MAX_TOOL_CALLS_PER_TURN} 次调用上限，跳过其余调用")
 
             if tool_results:
                 # Send tool results back to AI for final response
                 followup = self.ai.chat(
                     full_prompt,
-                    f"工具执行结果:\n" + "\n".join(tool_results) + "\n\n请基于这些结果给用户最终答复。",
+                    f"用户问题:\n{user_message}\n\n工具执行结果:\n"
+                    + "\n".join(tool_results) + "\n\n请基于这些结果回答用户问题。",
                 )
-                return text_response + "\n\n---\n**工具执行结果:**\n" + "\n".join(tool_results) + "\n\n**AI:** " + followup
+                return (text_response + "\n\n---\n**工具执行结果**\n" + "\n".join(tool_results)
+                        + "\n\n**AI** " + (followup or "AI 本次没有返回正文。"))
 
         return response

@@ -65,6 +65,9 @@ def generate_report(report_date=None):
             df = dm.get(code, start_str, end_str)
             if isinstance(df, pd.DataFrame) and len(df) >= 60:
                 info = analyze_one(df, code)
+                if info is None:
+                    errors.append(f"{code}: data insufficient")
+                    continue
                 info["code"] = code
                 info["name"] = STOCK_NAMES.get(code, "?")
                 results.append(info)
@@ -92,7 +95,7 @@ def generate_report(report_date=None):
     holds = [r for r in results if r["signal"] == "HOLD"]
     lines.append(f"## 概览")
     lines.append(f"- 扫描股票: {len(results)} 只")
-    lines.append(f"- 买入信号: {len(buys)} 只 (置信度>=60%)")
+    lines.append(f"- 买入信号: {len(buys)} 只")
     lines.append(f"- 卖出信号: {len(sells)} 只")
     lines.append(f"- 观望: {len(holds)} 只")
     if errors:
@@ -104,7 +107,7 @@ def generate_report(report_date=None):
         lines.append("## 买入信号")
         lines.append("| 代码 | 名称 | 现价 | RSI | MA20 | MA50 | 置信度 | 建议股数 | 止损价 |")
         lines.append("|------|------|------|-----|------|------|--------|----------|--------|")
-        for r in [x for x in buys if x["confidence"] >= 0.4]:
+        for r in buys:
             lines.append(f"| {r['code']} | {r['name']} | {r['price']} | {r['rsi']} | "
                         f"{r['ma20']} | {r['ma50']} | {r['confidence']:.0%} | "
                         f"{r['shares'] or '-'} | {r['stop_loss'] or '-'} |")
@@ -126,9 +129,8 @@ def generate_report(report_date=None):
     for r in results:
         d = r["details"]
         def v(k): return "买" if d.get(k,0)==1 else ("卖" if d.get(k,0)==-1 else "-")
-        lines.append(f"| {r['code']} | {v('趋势均线(20/50)')} | {v('MACD交叉(12/26/9)')} | "
-                    f"{v('动量(60日)')} | {v('量确认(20/50)')} | {v('反转(BB+RSI)')} | "
-                    f"**{r['signal']}** |")
+        votes = " | ".join(v(name) for name, _ in STRATEGIES)
+        lines.append(f"| {r['code']} | {votes} | **{r['signal']}** |")
 
     if errors:
         lines.append("")

@@ -187,7 +187,7 @@ def _load_or_init_ic() -> dict[str, float]:
             return json.load(f)
     # Default equal IC weights for all factor groups
     return {
-        "ep_ratio": 0.03, "bp_ratio": 0.03, "ps_proxy": 0.02,
+        "ep_ratio": 0.03, "bp_ratio": 0.03, "sp_ratio": 0.02,
         "mom_1m": 0.04, "mom_3m": 0.05, "mom_6m": 0.05, "mom_12m": 0.04,
         "mom_1m_ex5d": 0.03,
         "roe": 0.05, "gross_margin": 0.03, "debt_ratio": 0.02, "eps": 0.04,

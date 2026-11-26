@@ -15,5 +15,7 @@ pytest==9.1.1
 black==26.5.1
 openai==2.44.0
 streamlit==1.58.0
+# 与此版 Streamlit 的静态资源压缩中间件兼容
+starlette==0.52.1
 plotly==6.8.0
 requests==2.34.2

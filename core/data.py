@@ -1,28 +1,49 @@
 """Data pipeline — fetch, clean, cache. Single entry point."""
 import time, re, random
+import csv
+from functools import lru_cache
 import pandas as pd
 import numpy as np
 from pathlib import Path
 from datetime import date, datetime
+from tempfile import NamedTemporaryFile
 from loguru import logger
 import requests
 import akshare as ak
 
 # Stock code must be exactly 6 digits
-_VALID_CODE = re.compile(r'^\d{6}$')
+_VALID_CODE = re.compile(r"[0-9]{6}")
+_OHLCV = ["Open", "High", "Low", "Close", "Volume"]
+_DAILY_SOURCES = {
+    "sina": "新浪财经",
+    "eastmoney": "东方财富",
+    "tickflow": "TickFlow",
+}
 
 # Fallback: typical number of A-share stocks (~5500 as of 2025)
 _DEFAULT_MARKET_SIZE = 5535
 
 
-def _validate_code(code: str) -> str:
-    """Validate and normalize a 6-digit stock code. Raises ValueError if invalid."""
-    code = code.strip()
-    if not code:
-        raise ValueError("Stock code must not be empty")
+@lru_cache(maxsize=1)
+def _bse_code_mapping():
+    # 北交所《存量上市公司股票新旧代码对照表》含后三位冲突时的例外。
+    # https://www.bse.cn/service/code_mapping.html
+    with Path(__file__).with_name("bse_code_mapping.csv").open(encoding="ascii", newline="") as handle:
+        return {row["old_code"]: row["new_code"] for row in csv.DictReader(handle)}
+
+
+def normalize_stock_code(code: str) -> str:
+    """补齐股票代码，并将已切换的北交所旧代码映射至新代码。"""
+    if not isinstance(code, str):
+        raise ValueError("请输入有效的 6 位股票代码。")
+    code, dot, suffix = code.strip().upper().partition(".")
+    if not code or not _VALID_CODE.fullmatch(code.zfill(6)):
+        raise ValueError("请输入有效的 6 位股票代码。")
     code = code.zfill(6)
-    if not _VALID_CODE.match(code):
-        raise ValueError(f"Invalid stock code: {code!r}")
+    if code.startswith(("4", "8")):
+        code = _bse_code_mapping().get(code, code)
+    if dot and suffix != _prefix(code).upper():
+        raise ValueError("股票代码与交易所后缀不匹配。")
     return code
 
 
@@ -33,73 +54,186 @@ class DataManager:
     def get(self, codes, start="2020-01-01", end=None, refresh=False):
         if end is None: end = date.today().strftime("%Y-%m-%d")
         if isinstance(codes, str): codes = [codes]
-        codes = [_validate_code(c) for c in codes]
+        normalized = [(normalize_stock_code(code), code) for code in codes]
         results = {}
-        for c in codes:
-            df = self._get_one(c, start, end, refresh)
-            if not df.empty: results[c] = df
+        for symbol, original in normalized:
+            df = self._get_one(symbol, start, end, refresh)
+            if not df.empty:
+                results[original.strip().split(".", 1)[0].zfill(6)] = df
         if len(results) == 1: return list(results.values())[0]
         return results if results else pd.DataFrame()
 
     def _get_one(self, code, start, end, refresh):
-        path = self.cache_dir / f"{code}.parquet"
-        cache_max_age_hours = 24  # re-fetch daily data after 24h
-
-        if not refresh and path.exists():
-            file_age_hours = (time.time() - path.stat().st_mtime) / 3600
-            if file_age_hours < cache_max_age_hours:
-                cached = pd.read_parquet(path)
-                if isinstance(cached.index, pd.DatetimeIndex):
-                    if pd.Timestamp(start) >= cached.index.min() and pd.Timestamp(end) <= cached.index.max():
-                        return cached.loc[pd.Timestamp(start):pd.Timestamp(end)]
-            else:
-                logger.debug(f"Cache expired for {code} (age: {file_age_hours:.1f}h)")
-
-        # ── Fetch: route by instrument type ──
-        if _is_etf(code):
-            df = _fetch_etf_history(code, start, end)
-        else:
+        start_day, end_day = pd.Timestamp(start), pd.Timestamp(end)
+        if start_day > end_day:
+            raise ValueError("开始日期不能晚于结束日期")
+        cached = []
+        # 前复权历史会随除权事件重算，每次保存一个来源的完整请求结果。
+        paths = [self.cache_dir / source / f"{code}.parquet" for source in _DAILY_SOURCES]
+        paths.append(self.cache_dir / f"{code}.parquet")
+        for path in paths:
             try:
-                raw = ak.stock_zh_a_daily(symbol=f"{_prefix(code)}{code}", start_date=start.replace("-",""),
-                                           end_date=end.replace("-",""), adjust="qfq")
-            except Exception:
-                try:
-                    raw = ak.stock_zh_a_hist(symbol=code, period="daily", start_date=start.replace("-",""),
-                                              end_date=end.replace("-",""), adjust="qfq")
-                except Exception:
-                    logger.warning(f"Both akshare APIs failed for {code}")
-                    return pd.DataFrame()
+                modified = path.stat().st_mtime
+                history = _normalize_history(pd.read_parquet(path))
+            except FileNotFoundError:
+                continue
+            except (OSError, ValueError) as exc:
+                logger.warning(f"读取股票 {code} 的日线缓存失败: {exc}")
+                continue
+            if history.empty:
+                continue
+            window = history.loc[start_day:end_day]
+            if window.empty:
+                continue
+            window.attrs["cached"] = True
+            first = pd.Timestamp(history.attrs.get("requested_start", history.index.min()))
+            last = pd.Timestamp(history.attrs.get("requested_end", history.index.max()))
+            covers = first <= start_day and last >= end_day
+            cached.append((window, covers and time.time() - modified < 86400, modified))
 
-            if raw is None or raw.empty: return pd.DataFrame()
-            df = raw.rename(columns={"date":"Date","open":"Open","high":"High","low":"Low","close":"Close","volume":"Volume","成交额":"Turnover"})
-            if "Date" in df.columns: df["Date"] = pd.to_datetime(df["Date"]); df = df.set_index("Date")
-            df.index.name = "Date"; df = df.sort_index()
+        if not refresh:
+            fresh = [entry for entry in cached if entry[1]]
+            if fresh:
+                return max(fresh, key=lambda entry: (entry[0].index[-1], entry[2]))[0]
 
-        # ── Common post-processing ──
-        for col in ["Open","High","Low","Close","Volume"]:
-            if col in df.columns: df[col] = pd.to_numeric(df[col], errors="coerce")
-        if "Close" in df.columns: df = df.dropna(subset=["Close"])
+        fetch_history = _fetch_etf_history if _is_etf(code) else _fetch_stock_history
+        df = _normalize_history(fetch_history(code, start, end))
+        if df.empty and _is_etf(code):
+            df = _fetch_tickflow_history(code, start, end)
         if not df.empty:
-            if path.exists():
-                old = pd.read_parquet(path); df = pd.concat([old, df]).sort_index()
-                df = df[~df.index.duplicated(keep="last")]
-            df.to_parquet(path)
-        return df.loc[pd.Timestamp(start):pd.Timestamp(end)] if not df.empty else df
+            df.attrs.update(requested_start=start_day.strftime("%Y-%m-%d"),
+                            requested_end=end_day.strftime("%Y-%m-%d"))
+            target = self.cache_dir / df.attrs["source"] / f"{code}.parquet"
+            try:
+                _save_history(df, target)
+            except OSError as exc:
+                logger.warning(f"写入股票 {code} 的日线缓存失败: {exc}")
+            return df
+
+        if cached:
+            df = max(cached, key=lambda entry: (entry[0].index[-1], len(entry[0]), entry[2]))[0]
+            df.attrs["stale_cache"] = True
+            return df
+        return pd.DataFrame()
+
+
+def _save_history(df, target):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with NamedTemporaryFile(dir=target.parent, suffix=".parquet", delete=False) as temporary:
+        temporary_path = Path(temporary.name)
+    try:
+        df.to_parquet(temporary_path)
+        temporary_path.replace(target)
+    finally:
+        temporary_path.unlink(missing_ok=True)
+
+
+def _normalize_history(raw):
+    if raw is None or raw.empty:
+        return pd.DataFrame()
+    df = raw.rename(columns={
+        "date": "Date", "open": "Open", "high": "High", "low": "Low", "close": "Close",
+        "volume": "Volume", "amount": "Turnover", "日期": "Date", "开盘": "Open",
+        "最高": "High", "最低": "Low", "收盘": "Close", "成交量": "Volume", "成交额": "Turnover",
+    })
+    if "Date" in df.columns:
+        df["Date"] = pd.to_datetime(df["Date"], errors="coerce")
+        df = df.set_index("Date")
+    if not isinstance(df.index, pd.DatetimeIndex) or not set(_OHLCV).issubset(df):
+        return pd.DataFrame()
+    df.index.name = "Date"
+    df[_OHLCV] = df[_OHLCV].apply(pd.to_numeric, errors="coerce")
+    df = df.replace([np.inf, -np.inf], np.nan).dropna(subset=_OHLCV)
+    return df.loc[df.index.notna() & ~df.index.duplicated(keep="last")].sort_index()
+
+
+def _fetch_stock_history(code, start, end):
+    start_fmt, end_fmt = start.replace("-", ""), end.replace("-", "")
+    try:
+        raw = ak.stock_zh_a_daily(symbol=f"{_prefix(code)}{code}", start_date=start_fmt,
+                                 end_date=end_fmt, adjust="qfq")
+        df = _normalize_history(raw)
+        if not df.empty:
+            df = df.loc[start:end]
+            if not df.empty:
+                df.attrs["source"] = "sina"
+                return df
+    except Exception as exc:
+        logger.debug(f"新浪日线不可用 {code}: {exc}")
+    try:
+        raw = ak.stock_zh_a_hist(symbol=code, period="daily", start_date=start_fmt,
+                                end_date=end_fmt, adjust="qfq", timeout=5)
+        df = _normalize_history(raw)
+        if not df.empty:
+            df = df.loc[start:end]
+            # 东财股票日线成交量用手，统一换算为股。
+            df["Volume"] *= 100
+            df.attrs["source"] = "eastmoney"
+            if not df.empty:
+                return df
+    except Exception as exc:
+        logger.debug(f"东方财富日线不可用 {code}: {exc}")
+    return _fetch_tickflow_history(code, start, end)
+
+
+def _fetch_tickflow_history(code, start, end):
+    first = pd.Timestamp(start, tz="Asia/Shanghai")
+    last = pd.Timestamp(end, tz="Asia/Shanghai") + pd.Timedelta(days=1, milliseconds=-1)
+    try:
+        response = requests.get(
+            "https://free-api.tickflow.org/v1/klines",
+            params={
+                "symbol": f"{code}.{_prefix(code).upper()}",
+                "period": "1d",
+                "count": 10000,
+                "start_time": first.value // 1_000_000,
+                "end_time": last.value // 1_000_000,
+                "adjust": "forward_additive",
+            },
+            timeout=6,
+        )
+        response.raise_for_status()
+        payload = response.json()
+        if not isinstance(payload, dict):
+            return pd.DataFrame()
+        df = pd.DataFrame(payload.get("data", payload))
+        if "timestamp" not in df.columns:
+            return pd.DataFrame()
+        df["Date"] = (
+            pd.to_datetime(df.pop("timestamp"), unit="ms", utc=True)
+            .dt.tz_convert("Asia/Shanghai").dt.tz_localize(None).dt.normalize()
+        )
+        df = _normalize_history(df)
+        if not df.empty:
+            df = df.loc[start:end]
+            df["Volume"] *= 100
+            df.attrs["source"] = "tickflow"
+        return df
+    except (requests.RequestException, ValueError, TypeError) as exc:
+        logger.warning(f"TickFlow 日线不可用 {code}: {exc}")
+        return pd.DataFrame()
+
+
+def daily_history_caption(df):
+    source = _DAILY_SOURCES.get(df.attrs.get("source"), "本地历史缓存")
+    if df.attrs.get("stale_cache") and source != "本地历史缓存":
+        source += "（本地缓存）"
+    return f"日线来源 {source} · 最后交易日 {df.index[-1]:%Y-%m-%d}"
 
 def _prefix(code):
     """Return exchange prefix for a 6-digit A-share code.
 
     Shanghai: 6xxxxx (stock), 9xxxxx (B-share), 5xxxxx (ETF)
     Shenzhen: 0xxxxx/2xxxxx/3xxxxx (stock), 1xxxxx (ETF)
-    Beijing:  8xxxxx
+    Beijing:  920xxx, 4xxxxx or 8xxxxx
     """
     c0 = code[0]
+    if code.startswith("920") or c0 in "48":
+        return "bj"
     if c0 in "569":    # stocks 6/9 + ETFs 5 → Shanghai
         return "sh"
     elif c0 in "0123": # stocks 0/2/3 + ETFs 1 → Shenzhen
         return "sz"
-    elif c0 == "8":    # Beijing Stock Exchange
-        return "bj"
     return "sh"  # defensive default
 
 def _is_etf(code: str) -> bool:
@@ -169,6 +303,9 @@ def _fetch_etf_history(code: str, start: str, end: str) -> pd.DataFrame:
     if raw is not None and not raw.empty:
         df = _standardize_etf_em(raw)
         if not df.empty:
+            if "Volume" in df:
+                df["Volume"] *= 100
+            df.attrs["source"] = "eastmoney"
             return df
 
     # ── Fallback: Sina ETF history ──
@@ -185,6 +322,7 @@ def _fetch_etf_history(code: str, start: str, end: str) -> pd.DataFrame:
             except Exception:
                 pass
         if not df.empty:
+            df.attrs["source"] = "sina"
             return df
 
     return pd.DataFrame()
@@ -286,11 +424,19 @@ def _fetch_em_snapshot(min_price, max_price=None):
 
     # Fetch remaining pages sequentially with jittered delays
     if total_pages > 1:
+        missed_pages = 0
         for p in range(2, total_pages + 1):
             time.sleep(0.5 + random.uniform(0, 0.25))  # ~2 pages/sec with jitter
             rows = _fetch_em_page(session, p)
             if rows:
                 all_rows.extend(rows)
+                missed_pages = 0
+            else:
+                missed_pages += 1
+                if missed_pages >= 2:
+                    # 连续缺页时交给备用源，避免首页等待整轮失败请求。
+                    logger.warning("东方财富行情连续缺页，切换备用数据源")
+                    return pd.DataFrame()
 
     df = pd.DataFrame(all_rows).rename(columns=EM_FIELDS)
     keep = [v for v in EM_FIELDS.values() if v in df.columns]

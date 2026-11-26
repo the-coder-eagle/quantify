@@ -83,11 +83,10 @@ def compute_all_factors(df_ohlcv, snapshot_row) -> dict[str, float | None]:
 # -- Factor group implementations --
 
 def compute_value_factors(code: str, snapshot) -> dict:
-    """PE (inverse), PB (inverse), PS (from turnover)."""
+    """用实际估值字段计算价值因子。"""
     pe = _safe_float(snapshot.get("pe_ttm"))
     pb = _safe_float(snapshot.get("pb"))
-    circ_mv = _safe_float(snapshot.get("circ_mv"))
-    turnover = _safe_float(snapshot.get("turnover"))
+    ps = _safe_float(snapshot.get("ps_ttm"))
 
     factors = {}
     # E/P ratio (inverse PE -- higher is cheaper, handles negative PE gracefully)
@@ -100,10 +99,8 @@ def compute_value_factors(code: str, snapshot) -> dict:
     if pb is not None and pb > 0:
         factors["bp_ratio"] = round(1.0 / pb, 6)
 
-    # PS (price-to-sales) proxy: market_cap / turnover_ratio
-    # Rough: turnover gives us a sense of revenue scale
-    if circ_mv is not None and turnover is not None and turnover > 0:
-        factors["ps_proxy"] = round(circ_mv / turnover, 2)
+    if ps is not None and ps > 0:
+        factors["sp_ratio"] = round(1.0 / ps, 6)
 
     return factors
 
@@ -247,7 +244,7 @@ def compute_sentiment_factors(code: str, ai_client=None) -> dict:
         if not news_list:
             return {}
         result = news_sentiment(news_list, ai_client)
-        if "score" in result:
+        if result.get("method") == "ai" and "score" in result:
             return {"news_sentiment": result["score"], "sentiment_confidence": result.get("confidence", 0)}
         return {}
     except Exception:

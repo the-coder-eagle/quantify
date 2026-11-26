@@ -1,55 +1,54 @@
 @echo off
+setlocal
 title Quantify AI
-
-set "PROJECT_DIR=%~dp0"
-set "PROJECT_DIR=%PROJECT_DIR:~0,-1%"
+cd /d "%~dp0" || goto :failed
 set "PORT=57921"
-set "VENV=%PROJECT_DIR%\.venv"
-set "STREAMLIT=%VENV%\Scripts\streamlit.exe"
+set "APP_PATH=%CD%\app.py"
+set "VENV_PY=%CD%\.venv\Scripts\python.exe"
+set "LOCK=requirements-lock.txt"
+set "INSTALLED=.venv\installed-requirements.txt"
 
-cd /d "%PROJECT_DIR%"
-
-echo.
-echo ============================================================
-echo   Quantify AI - Trading Decision System
-echo ============================================================
-echo.
-
-:: Step 1: Clean zombie port
-echo [1/4] Checking port %PORT% ...
-for /f "tokens=5" %%a in ('netstat -ano ^| findstr ":%PORT% " 2^>nul') do (
-    echo   Killing process %%a on port %PORT%
-    taskkill /F /PID %%a 2>nul
+rem Reopen this dashboard if its server is already listening.
+powershell -NoProfile -Command "$listener = Get-NetTCPConnection -State Listen -LocalPort %PORT% -ErrorAction SilentlyContinue | Select-Object -First 1; if (-not $listener) { exit 0 }; $proc = Get-CimInstance Win32_Process -Filter ('ProcessId=' + $listener.OwningProcess); if ($proc.CommandLine -and $proc.CommandLine.Contains($env:APP_PATH) -and $proc.CommandLine.Contains('streamlit run')) { exit 2 }; exit 1"
+if errorlevel 3 goto :failed
+if errorlevel 2 (
+    start "" "http://localhost:%PORT%"
+    exit /b 0
 )
-echo   Port ready
-
-:: Step 2: Check venv
-echo [2/4] Checking Python environment ...
-if not exist "%VENV%\Scripts\python.exe" (
-    echo   ERROR: .venv not found at %VENV%
-    echo   Please create venv: python -m venv .venv
-    pause
-    exit /b 1
+if errorlevel 1 (
+    echo Port %PORT% is in use by another application.
+    goto :failed
 )
-call "%VENV%\Scripts\activate.bat"
 
-:: Step 3: Install / update dependencies
-echo [3/4] Installing dependencies ...
-pip install -r "%PROJECT_DIR%\requirements.txt" -q
-if %errorlevel% neq 0 (
-    echo   WARNING: Some packages failed to install
-    echo   Trying to install core packages...
-    pip install streamlit plotly requests akshare pandas numpy loguru pyyaml openai -q
+where uv >nul 2>&1 && set "HAS_UV=1" || set "HAS_UV="
+if not exist "%VENV_PY%" (
+    echo Creating Python environment...
+    if defined HAS_UV (
+        uv venv --python 3.12 .venv
+    ) else (
+        python -m venv .venv
+    )
+    if errorlevel 1 goto :failed
 )
-echo   Dependencies OK
 
-:: Step 4: Launch
-echo [4/4] Starting dashboard ...
-echo.
-echo   URL: http://localhost:%PORT%
-echo   Press Ctrl+C to stop
-echo.
-start "" http://localhost:%PORT%
-"%VENV%\Scripts\streamlit.exe" run "%PROJECT_DIR%\app.py" --server.port %PORT% --server.headless true
+fc /b "%LOCK%" "%INSTALLED%" >nul 2>&1 && goto :launch
+echo Installing dependencies...
+if defined HAS_UV (
+    uv pip install --python "%VENV_PY%" -r "%LOCK%"
+) else (
+    "%VENV_PY%" -m ensurepip || goto :failed
+    "%VENV_PY%" -m pip install -r "%LOCK%"
+)
+if errorlevel 1 goto :failed
+copy /y "%LOCK%" "%INSTALLED%" >nul || goto :failed
 
+:launch
+echo Starting Quantify at http://localhost:%PORT%
+"%VENV_PY%" -m streamlit run "%APP_PATH%" --server.address 127.0.0.1 --server.port %PORT% --server.headless false --server.showEmailPrompt false
+if errorlevel 1 goto :failed
+exit /b 0
+
+:failed
+echo Quantify could not start. See the message above.
 pause
+exit /b 1

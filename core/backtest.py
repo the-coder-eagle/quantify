@@ -15,10 +15,11 @@ class BacktestResult:
     equity: pd.Series; returns: pd.Series; positions: pd.Series
     benchmark_equity: pd.Series; benchmark_returns: pd.Series
     trades: pd.DataFrame; total_cost: float
+    closed_trades: pd.DataFrame | None = None
 
     def summary(self, rf=0.03):
         s = _metrics(self.equity, self.returns, self.benchmark_returns, rf)
-        trades = _extract_trades(self.positions, self.benchmark_returns)
+        trades = self.closed_trades if self.closed_trades is not None else self.trades
         tr = trades["return"] if not trades.empty else pd.Series(dtype=float)
         s["Total Return"] = f"{_total_return(self.equity)*100:.2f}%"
         s["Benchmark"] = f"{_total_return(self.benchmark_equity)*100:.2f}%"
@@ -34,34 +35,41 @@ class BacktestResult:
 
 class BacktestEngine:
     def __init__(self, strategy=None, commission=0.0003, stamp=0.001, slippage=0.001,
-                 long_only=True, min_commission=None, price_limit=0.10):
+                 long_only=True, min_commission=None, price_limit=None):
         self.strategy = strategy; self.commission = commission
         self.stamp = stamp; self.slippage = slippage; self.long_only = long_only
         self.min_commission = min_commission if min_commission is not None else _DEFAULT_MIN_COMMISSION
         self.price_limit = price_limit
 
-    def run(self, df, code="stock"):
+    def run(self, df, code="stock", *, evaluation_start=0):
         if self.strategy is None: raise ValueError("No strategy set")
+        if not 0 <= evaluation_start < len(df):
+            raise ValueError("回测区间没有可用行情")
         signals = self.strategy.generate_signals(df)
-        positions = signals.shift(1).fillna(0).astype(int)
+        positions = signals.shift(1).fillna(0).astype(int).iloc[evaluation_start:]
         if self.long_only: positions = positions.clip(lower=0)
-        asset_ret = df["Close"].pct_change().fillna(0)
-        # Apply daily price limits (涨跌停)
-        asset_ret = asset_ret.clip(lower=-self.price_limit, upper=self.price_limit)
-        strat_ret = positions * asset_ret; total_cost = 0.0
-        changes = positions.diff().fillna(0)
-        for i in range(1, len(df)):
-            ch = changes.iloc[i]
-            if ch == 0: continue
-            cost = self.commission + self.slippage + (self.stamp if ch < 0 else 0)
-            strat_ret.iloc[i] -= cost * abs(ch); total_cost += cost * abs(ch)
-        equity = (1 + strat_ret).cumprod(); equity = equity / equity.iloc[0]
-        bench = (1 + asset_ret).cumprod(); bench = bench / bench.iloc[0]
+        asset_ret = df["Close"].pct_change(fill_method=None).fillna(0).iloc[evaluation_start:]
+        if self.price_limit is not None:
+            asset_ret = asset_ret.clip(lower=-self.price_limit, upper=self.price_limit)
+        previous = positions.shift(1, fill_value=0)
+        changed = positions.ne(previous)
+        exited = previous.where(changed, 0)
+        entered = positions.where(changed, 0)
+        base_cost = self.commission + self.slippage
+        entry_cost = entered.abs() * base_cost + entered.lt(0) * self.stamp
+        exit_cost = exited.abs() * base_cost + exited.gt(0) * self.stamp
+        held_returns = positions * asset_ret - entry_cost
+        strat_ret = held_returns - exit_cost
+        total_cost = float((entry_cost + exit_cost).sum())
+        equity = (1 + strat_ret).cumprod()
+        bench = (1 + asset_ret).cumprod()
         return BacktestResult(equity=equity, returns=strat_ret, positions=positions,
                                benchmark_equity=bench, benchmark_returns=asset_ret,
-                               trades=_extract_trades(positions, asset_ret), total_cost=total_cost)
+                               trades=_extract_trades(positions, asset_ret), total_cost=total_cost,
+                               closed_trades=_extract_trades(positions, asset_ret, entry_cost, exit_cost))
 
-def walk_forward(strategy_or_cls, df, param_grid=None, train_months=24, test_months=6, **strat_kwargs):
+def walk_forward(strategy_or_cls, df, param_grid=None, train_months=24, test_months=6, *,
+                 warmup=False, **strat_kwargs):
     """Walk-forward validation. Returns out-of-sample equity.
 
     Args:
@@ -72,6 +80,7 @@ def walk_forward(strategy_or_cls, df, param_grid=None, train_months=24, test_mon
             Defaults to ``strategy_or_cls.param_grid`` if available.
         train_months: Training window in months.
         test_months: Testing window in months.
+        warmup: Carry training-period data into test indicators; account starts flat.
         **strat_kwargs: Passed to strategy constructor if ``strategy_or_cls`` is a class.
     """
     # Resolve strategy class + param grid
@@ -80,39 +89,39 @@ def walk_forward(strategy_or_cls, df, param_grid=None, train_months=24, test_mon
     else:
         strategy_cls = type(strategy_or_cls)
 
+    if train_months <= 0 or test_months <= 0:
+        raise ValueError("train_months and test_months must be positive")
     if param_grid is None:
         param_grid = getattr(strategy_or_cls, "param_grid", None)
     if not param_grid:
         logger.warning("walk_forward: no param_grid available, returning None")
         return None
 
-    if train_months <= 0 or test_months <= 0:
-        raise ValueError("train_months and test_months must be positive")
-
     results = []; n = len(df)
     start_idx = train_months * 21  # ~21 trading days/month
     test_len = test_months * 21
     while start_idx + test_len <= n:
-        train = df.iloc[:start_idx]; test = df.iloc[start_idx:start_idx + test_len]
+        train = df.iloc[:start_idx]
         best_params = None; best_sharpe = -999
         from itertools import product
         for combo in product(*param_grid.values()):
             params = dict(zip(param_grid.keys(), combo))
-            s = strategy_cls(**params, **strat_kwargs)
+            s = strategy_cls(**(strat_kwargs | params))
             r = BacktestEngine(s).run(train)
             sh = _sharpe(r.returns)
             if sh > best_sharpe: best_sharpe = sh; best_params = params
         if best_params:
-            s = strategy_cls(**best_params, **strat_kwargs)
-            r = BacktestEngine(s).run(test)
+            s = strategy_cls(**(strat_kwargs | best_params))
+            end = start_idx + test_len
+            if warmup:
+                # 用训练期行情预热指标，收益和建仓费用从测试期开始。
+                r = BacktestEngine(s).run(df.iloc[:end], evaluation_start=start_idx)
+            else:
+                r = BacktestEngine(s).run(df.iloc[start_idx:end])
             results.append(r)
         start_idx += test_len
     if not results: return None
-    # Each window starts flat; compound its net returns onto prior capital.
-    # This preserves the existing independent-window execution convention.
-    combined_returns = pd.concat([r.returns for r in results])
-    combined_eq = (1 + combined_returns).cumprod()
-    combined_eq = combined_eq[~combined_eq.index.duplicated(keep="first")]
+    combined_eq = (1 + pd.concat([r.returns for r in results])).cumprod()
     return {"equity": combined_eq, "n_windows": len(results)}
 
 # --- Internal metrics ---
@@ -126,29 +135,31 @@ def _win_rate(tr): c=tr.dropna(); return float((c>0).sum()/len(c)) if len(c)>0 e
 def _profit_factor(tr): c=tr.dropna(); g=c[c>0].sum(); l=abs(c[c<0].sum()); return float(g/l) if l>0 else (float("inf") if g>0 else 0.0)
 def _metrics(eq, ret, bench_ret, rf): return {"sharpe":_sharpe(ret,rf),"sortino":_sortino(ret,rf),"calmar":_annual_return(eq)/abs(_max_dd(eq)) if _max_dd(eq)!=0 else 0}
 
-def _extract_trades(positions, returns):
-    """Group nonzero position runs; returns belong only to held bars.
-
-    ``exit`` is the last held bar (inclusive), and ``days`` counts held bars.
-    Returns are gross of transaction costs, including an open final run.
-    """
+def _extract_trades(positions, asset_returns, entry_cost=None, exit_cost=None):
+    """按持仓方向分组。提供成本时只统计平仓交易，并扣除开平仓费用。"""
     trades = []
     i = 0
     while i < len(positions):
-        if positions.iloc[i] == 0:
+        direction = positions.iloc[i]
+        if not direction:
             i += 1
             continue
-        direction = positions.iloc[i]
         entry = i
         i += 1
         while i < len(positions) and positions.iloc[i] == direction:
             i += 1
-        tr = (1 + returns.iloc[entry:i] * direction).prod() - 1
+        returns = asset_returns.iloc[entry:i] * direction
+        exit_bar = i - 1
+        close_fee = 0
+        if exit_cost is not None:
+            if i == len(positions):
+                break
+            returns = returns - entry_cost.iloc[entry:i]
+            exit_bar = i
+            close_fee = exit_cost.iloc[i]
         trades.append({
-            "entry": positions.index[entry],
-            "exit": positions.index[i - 1],
-            "direction": int(direction),
-            "return": tr,
+            "entry": positions.index[entry], "exit": positions.index[exit_bar],
+            "direction": int(direction), "return": (1 + returns).prod() * (1 - close_fee) - 1,
             "days": i - entry,
         })
     return pd.DataFrame(trades)
@@ -167,13 +178,12 @@ def oos_quality_check(strategy, df, train_ratio=0.7):
         return {"is_sharpe": 0, "oos_sharpe": 0, "degradation": 0, "verdict": "SKIP"}
 
     train_df = df.iloc[:split_idx]
-    test_df = df.iloc[split_idx:]
 
     engine_is = BacktestEngine(strategy, long_only=True)
     is_result = engine_is.run(train_df)
 
     engine_oos = BacktestEngine(strategy, long_only=True)
-    oos_result = engine_oos.run(test_df)
+    oos_result = engine_oos.run(df, evaluation_start=split_idx)
 
     is_sharpe = _sharpe(is_result.returns)
     oos_sharpe = _sharpe(oos_result.returns)

@@ -1,5 +1,6 @@
 """Core stock analyzer — shared by app.py and daily_report.py."""
 from loguru import logger
+import math
 from .indicators import sma, rsi, atr, bollinger_bands
 from .strategies import ALL_STRATEGIES, ALL_STRATEGY_CLASSES
 from .regime import detect_regime, regime_risk_multiplier
@@ -74,14 +75,14 @@ def analyze_stock(df, capital=100_000, risk_pct=0.02,
         except Exception as e:
             logger.error(f"Strategy '{name}' failed: {e}")
 
-    total_weight = weighted_buys + weighted_sells
-    conf = weighted_buys / total_weight if total_weight > 0 else 0
-    if weighted_buys > weighted_sells and buys > 0:
-        sig = "BUY"
-    elif weighted_sells > weighted_buys:
-        sig = "SELL"
-    else:
+    total_weight = sum(strategy_weights.get(name, 0.0) for name, _ in strategies_to_use)
+    if math.isclose(weighted_buys, weighted_sells, abs_tol=1e-12):
         sig = "HOLD"
+    elif weighted_buys > weighted_sells:
+        sig = "BUY"
+    else:
+        sig = "SELL"
+    conf = max(weighted_buys, weighted_sells) / total_weight if sig != "HOLD" and total_weight > 0 else 0.0
 
     # ── Regime ──
     reg = detect_regime(df)
@@ -100,9 +101,10 @@ def analyze_stock(df, capital=100_000, risk_pct=0.02,
     stop = 0.0
     if sig == "BUY" and price > 0:
         adj_risk = risk_pct * regime_risk_multiplier(reg)
-        shares = position_size(capital, price, adj_risk, 0.05)
-        pos_value = shares * price
         stop = stop_loss_price(price, a, 2.0) if a > 0 else round(price * 0.95, 2)
+        stop = max(0.01, stop)
+        shares = position_size(capital, price, adj_risk, (price - stop) / price)
+        pos_value = shares * price
 
     result = {
         "code": "",
@@ -132,16 +134,20 @@ def analyze_stock(df, capital=100_000, risk_pct=0.02,
     percentile = None
     try:
         from .cross_section import load_latest_ranking
-        ranking = load_latest_ranking()
+        ranking = load_latest_ranking(as_of=df.index[-1].strftime("%Y-%m-%d"))
         if ranking is not None and code in ranking["code"].values:
             row = ranking[ranking["code"] == code].iloc[0]
-            factor_score = row.get("score")
-            percentile = row.get("percentile")
+            if math.isfinite(row["score"]):
+                factor_score = row["score"]
+            rank = row.get("percentile")
+            if rank is not None and math.isfinite(rank):
+                percentile = rank
     except Exception:
         pass
 
     if factor_score is not None:
         result["factor_score"] = round(factor_score, 4)
         result["percentile"] = round(percentile, 4) if percentile is not None else None
+        result["rank_date"] = ranking.attrs.get("date")
 
     return result

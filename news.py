@@ -20,43 +20,22 @@ def fetch(code, max_items=10):
         max_items: max news items to return
 
     Returns:
-        list of dicts with 'title' and 'time' keys
+        新闻标题、发布时间、媒体来源和原文链接。
     """
     code = str(code).zfill(6)
     try:
         import akshare as ak
-        # Primary: stock-specific news
         df = ak.stock_news_em(symbol=code)
-        if df is not None and not df.empty:
-            news = []
-            for _, row in df.head(max_items).iterrows():
-                news.append({
-                    "title": str(row.iloc[0])[:120],
-                    "time": str(row.iloc[-1]) if len(row) > 1 else "",
-                })
-            if news:
-                return news
+        if df is None or "新闻标题" not in df.columns:
+            return []
+        return [
+            {"title": str(row["新闻标题"]), "time": str(row.get("发布时间") or ""),
+             "source": str(row.get("文章来源") or ""), "url": str(row.get("新闻链接") or "")}
+            for row in df.dropna(subset=["新闻标题"]).head(max_items).fillna("").to_dict("records")
+            if row["新闻标题"]
+        ]
     except Exception as e:
         logger.warning(f"News fetch failed for {code}: {e}")
-
-    # Fallback: filter general market news by code mention
-    try:
-        import akshare as ak
-        df = ak.stock_news_em()
-        if df is not None and not df.empty:
-            news = []
-            for _, row in df.iterrows():
-                title = str(row.iloc[0])
-                if code in title or (len(row) > 1 and code in str(row.iloc[-1])):
-                    news.append({
-                        "title": title[:120],
-                        "time": str(row.iloc[-1]) if len(row) > 1 else "",
-                    })
-                    if len(news) >= max_items:
-                        break
-            return news
-    except Exception as e:
-        logger.warning(f"News fallback failed for {code}: {e}")
 
     return []
 
